@@ -1102,7 +1102,6 @@ function cloneState(v){return JSON.parse(JSON.stringify(v))}
 function comparableState(v){
   const copy=cloneState(v);
   // Die Vorschau ist nur für die Anzeige und darf die Synchronisierung nicht blockieren.
-  for(const day of copy.days||[])delete day._nextRoundPreview;
   return JSON.stringify(copy);
 }
 async function performSafeSave(){
@@ -1745,68 +1744,74 @@ function appleCalendarAppointment(id){
  document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1500);
 }
 
-function makeRound(ps,partnerCounts,opponentCounts,rests,lastRest,previousRounds=[]){
- if(ps.length===2){const flip=!!(currentDay && currentDay.rounds && currentDay.rounds.length%2);return {teams:flip?[[ps[1]],[ps[0]]]:[[ps[0]],[ps[1]]],rest:[]};}
- if(ps.length===3){
-   let best=null,bestScore=Infinity;
-   for(const duo of combos(ps,2)){
-     const solo=ps.find(p=>!duo.includes(p));
-     let z=(partnerCounts[pair(...duo)]||0)*100;
-     for(const p of duo)z+=(opponentCounts[pair(p,solo)]||0)*10;
-     z+=Math.random()*.001;
-     if(z<bestScore){bestScore=z;best={teams:[duo,[solo]],rest:[]}}
-   }
-   return best;
+function roundRoster(round){
+ return round.eligiblePlayers||[...new Set([...round.teams.flat(),...(round.rest||[])])];
+}
+function matchupKey(teams){
+ return JSON.stringify(teams.map(team=>JSON.stringify([...team].sort())).sort());
+}
+function schedulingHistory(day,projectLatest){
+ const partners=new Map(),opponents=new Map(),matchups=new Map();
+ const restDue=new Map(),lastMatch=new Map();
+ let matchIndex=0;
+ let streaks=new Map(),lastRest=new Set();
+ const completed=round=>!round.skipped&&(round.winner===0||round.winner===1);
+ const count=(counts,key)=>counts.set(key,(counts.get(key)||0)+1);
+ function recordMatch(teams){
+   const key=matchupKey(teams);
+   count(matchups,key);
+   lastMatch.set(key,matchIndex++);
+   for(const team of teams)if(team.length===2)count(partners,pair(...team));
+   for(const a of teams[0])for(const b of teams[1])count(opponents,pair(a,b));
  }
- // Bei genau vier aktiven Spielern immer denselben fairen Dreier-Zyklus:
- // Die erste tatsächlich gewählte Paarung bestimmt den Beginn des Zyklus.
- // Keine Zufallsentscheidung beim Gleichstand, damit Runde 4 = Runde 1 ist.
- if(ps.length===4){
-   const layouts=[
-     [[ps[0],ps[1]],[ps[2],ps[3]]],
-     [[ps[0],ps[2]],[ps[1],ps[3]]],
-     [[ps[0],ps[3]],[ps[1],ps[2]]]
-   ];
-   const first=previousRounds.find(r=>r.teams?.length===2 &&
-     r.teams.every(t=>t.length===2) && new Set(r.teams.flat()).size===4 &&
-     r.teams.flat().every(p=>ps.includes(p)));
-   if(first){
-     const firstIndex=layouts.findIndex(teams=>teams.some(t=>pair(...t)===pair(...first.teams[0])));
-     layouts.splice(firstIndex,1);
-     layouts.unshift(first.teams.map(t=>[...t]));
+ day.rounds.forEach((round,index)=>{
+   const projected=projectLatest&&index===day.rounds.length-1&&!round.skipped;
+   if(!completed(round)&&!projected)return;
+   recordMatch(round.teams);
+   const voluntary=new Set(round.voluntaryRest||[]);
+   const eligible=roundRoster(round).filter(p=>!voluntary.has(p));
+   const resting=new Set((round.rest||[]).filter(p=>eligible.includes(p)));
+   const share=resting.size/eligible.length;
+   const played=new Set(round.teams.flat());
+   const nextStreaks=new Map();
+   for(const p of eligible){
+     restDue.set(p,(restDue.get(p)||0)+share-Number(resting.has(p)));
+     if(played.has(p))nextStreaks.set(p,(streaks.get(p)||0)+1);
    }
-   let bestIndex=0,lowest=Infinity;
-   for(let i=0;i<layouts.length;i++){
-     const teams=layouts[i];
-     const count=(partnerCounts[pair(...teams[0])]||0)+(partnerCounts[pair(...teams[1])]||0);
-     if(count<lowest){lowest=count;bestIndex=i;}
-   }
-   return {teams:layouts[bestIndex],rest:[]};
- }
- let best=null,bestScore=Infinity;
- for(const four of combos(ps,4)){
-   const rest=ps.filter(p=>!four.includes(p));
-   const layouts=[
-     [[four[0],four[1]],[four[2],four[3]]],
-     [[four[0],four[2]],[four[1],four[3]]],
-     [[four[0],four[3]],[four[1],four[2]]]
+   streaks=nextStreaks;
+   lastRest=resting;
+ });
+ // An optional pause game affects matchup diversity. Bench rotation tracks the main court.
+ for(const game of day.parallelGames||[])if(completed(game))recordMatch(game.teams);
+ return {partners,opponents,matchups,lastMatch,restDue,streaks,lastRest};
+}
+function makeRound(players,requested=[],day={rounds:[]},projectLatest=false){
+ const available=players.filter(p=>!requested.includes(p));
+ if(available.length<2)return null;
+ const {partners,opponents,matchups,lastMatch,restDue,streaks,lastRest}=schedulingHistory(day,projectLatest);
+ let best=null,bestScore=null;
+ for(const group of combos(available,Math.min(4,available.length))){
+   const [a,b,c,d]=group;
+   const rest=available.filter(p=>!group.includes(p));
+   const layouts=group.length===4?[[[a,b],[c,d]],[[a,c],[b,d]],[[a,d],[b,c]]]:
+     group.length===3?[[[a,b],[c]],[[a,c],[b]],[[b,c],[a]]]:[[[a],[b]]];
+   // Give bench rotation priority over matchup choices. Positive debt means a rest is due.
+   const rotation=[
+     -Math.round(1e9*rest.reduce((sum,p)=>sum+(restDue.get(p)||0),0)),
+     rest.filter(p=>lastRest.has(p)).length,
+     -rest.reduce((sum,p)=>sum+(streaks.get(p)||0),0)
    ];
    for(const teams of layouts){
-     let z=0;
-     // Strongly prefer partner combinations that have not happened yet.
-     z+=(partnerCounts[pair(...teams[0])]||0)*120;
-     z+=(partnerCounts[pair(...teams[1])]||0)*120;
-     // Also spread opponents as evenly as possible.
-     for(const a of teams[0])for(const b of teams[1])z+=(opponentCounts[pair(a,b)]||0)*12;
-     // Fair breaks: prefer players with fewer breaks.
-     for(const p of rest)z+=(rests[p]||0)*45;
-     // Avoid consecutive breaks whenever an alternative exists.
-     for(const p of rest)if(lastRest.has(p))z+=1000;
-     // Keep total breaks balanced.
-     const projected=ps.map(p=>(rests[p]||0)+(rest.includes(p)?1:0));
-     z+=(Math.max(...projected)-Math.min(...projected))*35;
-     z+=Math.random()*.001;
-     if(z<bestScore){bestScore=z;best={teams,rest}}
+     const key=matchupKey(teams);
+     let partnerRepeats=0,opponentRepeats=0;
+     for(const team of teams)if(team.length===2)partnerRepeats+=partners.get(pair(...team))||0;
+     for(const a of teams[0])for(const b of teams[1])opponentRepeats+=opponents.get(pair(a,b))||0;
+     const score=[...rotation,matchups.get(key)||0,partnerRepeats,opponentRepeats,lastMatch.get(key)??-1];
+     const difference=bestScore?score.findIndex((value,i)=>value!==bestScore[i]):-1;
+     if(!bestScore||(difference>=0&&score[difference]<bestScore[difference])){
+       bestScore=score;
+       best={teams,rest:[...requested,...rest],eligiblePlayers:[...players],voluntaryRest:[...requested],winner:null,skipped:false};
+     }
    }
  }
  return best;
@@ -1814,18 +1819,7 @@ function makeRound(ps,partnerCounts,opponentCounts,rests,lastRest,previousRounds
 function createDay(){
  const ps=[...document.querySelectorAll(".present:checked")].map(x=>state.players[+x.dataset.i]);
  if(ps.length<2){alert("Bitte mindestens zwei Spieler auswählen.");return}
- const rounds=[],partnerCounts={},opponentCounts={},rests={};
- let lastRest=new Set();
- const n=1;
- for(let i=0;i<n;i++){
-   const r=makeRound(ps,partnerCounts,opponentCounts,rests,lastRest);
-   for(const t of r.teams)if(t.length===2)partnerCounts[pair(t[0],t[1])]=(partnerCounts[pair(t[0],t[1])]||0)+1;
-   for(const a of r.teams[0])for(const b of r.teams[1])opponentCounts[pair(a,b)]=(opponentCounts[pair(a,b)]||0)+1;
-   r.rest.forEach(p=>rests[p]=(rests[p]||0)+1);
-   lastRest=new Set(r.rest);
-   rounds.push({teams:r.teams,rest:r.rest,winner:null,skipped:false});
- }
- currentDay={id:Date.now(),date:date.value,players:ps,activePlayers:[...ps],rounds,archived:false};
+ currentDay={id:Date.now(),date:date.value,players:ps,activePlayers:[...ps],rounds:[makeRound(ps)],archived:false};
  state.days.push(currentDay);
  save();
  show("games");
@@ -1863,6 +1857,7 @@ async function saveLivePlayers(){
  // Keep a record of everyone who took part today, even if they leave later.
  currentDay.players=[...new Set([...(currentDay.players||[]),...chosen])];
  currentDay.activePlayers=chosen;
+ currentDay.pauseRequests=getPauseRequests().filter(p=>chosen.includes(p));
  const i=state.days.findIndex(d=>d.id===currentDay.id); if(i>=0)state.days[i]=currentDay;
  const ok=await save();
  if(ok){
@@ -1896,30 +1891,18 @@ async function togglePersonalPause(){
  currentDay.pauseRequests=req.includes(me)?req.filter(x=>x!==me):[...req,me];
  const i=state.days.findIndex(d=>d.id===currentDay.id);if(i>=0)state.days[i]=currentDay;
  await save();
- renderPersonalPause();
+ renderGames();
 }
-function buildNextRoundPreview(){
+function buildNextRoundPreview(projectLatest=false){
  if(!currentDay)return null;
- const ps=(currentDay.activePlayers&&currentDay.activePlayers.length?currentDay.activePlayers:currentDay.players)||[];
- if(ps.length<2)return null;
- const requested=getPauseRequests().filter(p=>ps.includes(p));
- const playing=ps.filter(p=>!requested.includes(p));
- if(playing.length<2)return null;
- const partnerCounts={},opponentCounts={},rests={};
- let lastRest=new Set();
- for(const old of currentDay.rounds){
-   for(const t of old.teams)if(t.length===2)partnerCounts[pair(t[0],t[1])]=(partnerCounts[pair(t[0],t[1])]||0)+1;
-   for(const a of old.teams[0])for(const b of old.teams[1])opponentCounts[pair(a,b)]=(opponentCounts[pair(a,b)]||0)+1;
-   old.rest.forEach(p=>rests[p]=(rests[p]||0)+1);
-   lastRest=new Set(old.rest);
- }
- const r=makeRound(playing,partnerCounts,opponentCounts,rests,lastRest,currentDay.rounds);
- return {teams:r.teams,rest:[...new Set([...requested,...r.rest])],winner:null,skipped:false};
+ const players=getActivePlayers();
+ const requested=getPauseRequests().filter(p=>players.includes(p));
+ return makeRound(players,requested,currentDay,projectLatest);
 }
 
 async function addAnotherGame(scrollToNew=true){
  if(!currentDay)return;
- const ps=(currentDay.activePlayers&&currentDay.activePlayers.length?currentDay.activePlayers:currentDay.players)||[];
+ const ps=getActivePlayers();
  if(ps.length<2){alert("Für ein weiteres Spiel müssen mindestens zwei Spieler aktiv sein.");return}
  const requested=getPauseRequests().filter(p=>ps.includes(p));
  const playing=ps.filter(p=>!requested.includes(p));
@@ -1927,11 +1910,9 @@ async function addAnotherGame(scrollToNew=true){
    alert("Es können nicht alle Pausenwünsche gleichzeitig berücksichtigt werden – mindestens zwei Spieler müssen für das nächste Spiel übrig bleiben.");
    return;
  }
- // Genau die Vorschau übernehmen, die bereits unter dem aktuellen Spiel angezeigt wird.
- const preview=currentDay._nextRoundPreview||buildNextRoundPreview();
- if(!preview){alert("Das nächste Spiel konnte nicht erstellt werden.");return}
- currentDay.rounds.push({teams:preview.teams.map(t=>[...t]),rest:[...preview.rest],winner:null,skipped:false});
- delete currentDay._nextRoundPreview;
+ const round=makeRound(ps,requested,currentDay);
+ if(!round){alert("Das nächste Spiel konnte nicht erstellt werden.");return}
+ currentDay.rounds.push(round);
  // Pausenwunsch gilt genau für das nächste neu erzeugte Spiel.
  currentDay.pauseRequests=[];
  const i=state.days.findIndex(d=>d.id===currentDay.id);
@@ -2023,7 +2004,6 @@ async function undoLastRound(){
  currentDay.rounds.pop();
  if(Array.isArray(currentDay.parallelGames))currentDay.parallelGames=currentDay.parallelGames.filter(g=>g.roundIndex<lastIndex);
  currentDay.pauseRequests=[];
- delete currentDay._nextRoundPreview;
  const idx=state.days.findIndex(d=>d.id===currentDay.id);if(idx>=0)state.days[idx]=currentDay;
  await save();
  renderGames();
@@ -2061,16 +2041,18 @@ async function saveManualRound(){
  if(new Set(selected).size!==selected.length){alert("Ein Spieler darf in diesem Spiel nur einmal vorkommen.");return}
  const winnerValue=document.getElementById("manualRoundWinner").value;
  const winner=winnerValue===""?null:Number(winnerValue);
- const rest=(currentDay.players||[]).filter(n=>!selected.includes(n));
- const round={teams,rest,winner,skipped:false,manual:true,finishedAt:winner===null?null:new Date().toISOString()};
- const oldRounds=cloneState(currentDay.rounds);
  const editing=manualEditingRound;
- if(editing===null)currentDay.rounds.push(round);
- else{
-   if(!currentDay.rounds[editing]||currentDay.rounds[editing].winner!==null){alert("Die Runde wurde zwischenzeitlich geändert.");return}
-   currentDay.rounds[editing]=round;
+ const old=editing===null?null:currentDay.rounds[editing];
+ if(editing!==null&&(!old||old.winner!==null||old.skipped)){
+   alert("Die Runde wurde zwischenzeitlich geändert.");return;
  }
- delete currentDay._nextRoundPreview;
+ const eligiblePlayers=[...new Set([...(old?roundRoster(old):getActivePlayers()),...selected])];
+ const rest=eligiblePlayers.filter(p=>!selected.includes(p));
+ const voluntaryRest=(old?.voluntaryRest||[]).filter(p=>rest.includes(p));
+ const round={teams,rest,eligiblePlayers,voluntaryRest,winner,skipped:false,manual:true,finishedAt:winner===null?null:new Date().toISOString()};
+ const oldRounds=cloneState(currentDay.rounds);
+ if(old)currentDay.rounds[editing]=round;
+ else currentDay.rounds.push(round);
  const idx=state.days.findIndex(d=>d.id===currentDay.id);if(idx>=0)state.days[idx]=currentDay;
  const ok=await save();
  if(!ok){currentDay.rounds=oldRounds;return}
@@ -2088,7 +2070,6 @@ async function movePendingRound(index,direction){
  [rounds[index],rounds[other]]=[rounds[other],rounds[index]];
  // Pausenspiele gehören zur Runde und wandern mit.
  (currentDay.parallelGames||[]).forEach(g=>{if(g.roundIndex===index)g.roundIndex=other;else if(g.roundIndex===other)g.roundIndex=index});
- delete currentDay._nextRoundPreview;
  const idx=state.days.findIndex(d=>d.id===currentDay.id);if(idx>=0)state.days[idx]=currentDay;
  const ok=await save();
  if(!ok){currentDay.rounds=oldRounds;currentDay.parallelGames=oldParallel;return}
@@ -2108,8 +2089,7 @@ function renderGames(){
    const next=currentDay.rounds[i+1];
    let preview=next;
    if(!preview && i===currentDay.rounds.length-1){
-     preview=buildNextRoundPreview();
-     currentDay._nextRoundPreview=preview;
+     preview=buildNextRoundPreview(true);
    }
    const nextMini=preview?`<div class="next-game-mini">👀 <strong>Als Nächstes:</strong> ${esc(preview.teams[0].join(" + "))} vs. ${esc(preview.teams[1].join(" + "))}</div>`:"";
    const pending=r.winner===null&&!r.skipped;
@@ -2122,7 +2102,8 @@ function renderGames(){
 }
 function update(){const i=state.days.findIndex(d=>d.id===currentDay.id);if(i>=0)state.days[i]=currentDay;save();renderGames()}
 async function winner(i,w){
- const r=currentDay.rounds[i];
+ const day=currentDay;
+ const r=day.rounds[i];
  const oldWinner=r.winner;
  const isLast=i===currentDay.rounds.length-1;
  r.winner=oldWinner===w?null:w;
@@ -2136,7 +2117,7 @@ async function winner(i,w){
  // kurz warten, dann exakt eine neue Runde über die bestehende Funktion erzeugen.
  if(isLast && r.winner!==null && r.winner!==oldWinner){
    await new Promise(resolve=>setTimeout(resolve,120));
-   addAnotherGame(false);
+   if(currentDay===day&&day.rounds.at(-1)===r&&r.winner===w&&!r.skipped)await addAnotherGame(false);
  }
 }
 function skip(i){currentDay.rounds[i].skipped=!currentDay.rounds[i].skipped;if(currentDay.rounds[i].skipped){currentDay.rounds[i].winner=null;currentDay.rounds[i].finishedAt=null}update()}
